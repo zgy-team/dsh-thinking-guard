@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { apply, name, inject } from './index.js'
+
+// 冒烟要在干净的环境里跑：真机上 config.json 可能存着 injectRules: true，
+// 读进来就会多挂一段规则，把「默认不注入」这条断言打掉。
+const sandbox = mkdtempSync(join(tmpdir(), 'thinking-guard-smoke-'))
+process.env.THINKING_GUARD_DIR = sandbox
+process.on('exit', () => rmSync(sandbox, { recursive: true, force: true }))
 
 const registered = {}
 const sections = []

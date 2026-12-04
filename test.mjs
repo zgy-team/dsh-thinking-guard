@@ -659,3 +659,240 @@ test('插入式打拍子：短块里报时句夹在中间就判，句首报时�
   ].join('\n')
   assert.equal(testing.analyze(normal, testing.DEFAULTS), undefined, '句首报时不该触发打拍子判据')
 })
+
+// ---- 「时间紧。行动。」这层壳：鼓点判据 + 结构判据 -------------------------
+
+test('鼓点外壳：锚点句后面跟的短祈使句一起清掉', () => {
+  const cfg = testing.DEFAULTS
+  // 实测样本（fishtank 会话 seq 9846）：报时被剥掉之后模型改用「时间紧」当节拍器。
+  const text = [
+    '提交成功。',
+    '现在发 #73 回帖：加载契约验证结论。',
+    '时间 10:22。',
+    '写回帖。',
+    '时间紧。',
+    '行动。',
+    '回帖里要写清楚：这是第一步验证。',
+    '时间紧。',
+    '行动。',
+  ].join('\n')
+  const hit = testing.analyze(text, cfg)
+  assert.ok(hit, '「时间紧」当节拍器也要抓')
+  assert.equal(hit.drum, true)
+
+  // 端到端：锚点之后的短句必须真的从块里消失。
+  return (async () => {
+    let blockEnd
+    const source = (async function* () {
+      yield { type: 'block-start', index: 0, blockType: 'reasoning' }
+      yield { type: 'reasoning-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'reasoning', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })()
+    for await (const chunk of testing.guardStream(source, cfg, () => {})) {
+      if (chunk.type === 'block-end') blockEnd = chunk
+    }
+    assert.ok(blockEnd, '应当收到 block-end')
+    const out = blockEnd.block.text
+    assert.ok(!/时间紧/.test(out), `「时间紧」不该留下：${out}`)
+    assert.ok(!/^行动。$/m.test(out), `「行动。」不该留下：${out}`)
+    assert.ok(/提交成功/.test(out), '实质内容要留下')
+  })()
+})
+
+test('结构判据：反复用同一批极短模板就报警，编号列表不许误判', () => {
+  const cfg = testing.DEFAULTS
+
+  // 真退化：句子极短、模板高度重复，一个具体词都没有指向。
+  const degen = Array.from({ length: 14 }, (_, i) => (i % 2 === 0 ? '时间紧。' : '行动。')).join('\n')
+  const hit = testing.detectStructural(degen, cfg)
+  assert.ok(hit, '同一批短模板反复用要报警')
+  assert.equal(hit.kind, 'structural')
+  assert.equal(hit.watch, true)
+  assert.equal(hit.filter, false, '结构判据只观察，不删字')
+
+  // 正常编号列表：`1.` `2.` `3.` 被归一化成同一个模板，绝不能当成退化。
+  const list = [
+    '1. 建临时目录',
+    '2. 把样本复制进去',
+    '3. 跑 migrate',
+    '4. 对比两边的行数',
+    '5. 记下差异',
+    '6. 回滚临时目录',
+    '7. 写结论',
+    '8. 更新文档',
+    '9. 提交',
+    '10. 推送',
+    '11. 看 CI',
+    '12. 收尾',
+  ].join('\n')
+  assert.equal(testing.detectStructural(list, cfg), undefined, '编号列表不是退化')
+
+  // 正常技术思考：长短句混合，模板丰富。
+  const normal = [
+    '先看 lib/resolve.js 的 overlayPathOf，它对 undefined 有兜底。',
+    '但 fallback 分支里没有处理相对路径，这就是 427 那个用例挂掉的原因。',
+    '改成 path.resolve(base, entry) 之后重跑。',
+    '另外 42 行的注释和实现对不上，顺手改掉。',
+    '剩下的等 CI 结果再说。',
+    '如果还挂就去看 resolve.test.mjs 的断言。',
+    '先这样。',
+    '跑测试。',
+    '看输出。',
+    '记结果。',
+    '再决定下一步。',
+  ].join('\n')
+  assert.equal(testing.detectStructural(normal, cfg), undefined, '正常思考不该报警')
+})
+
+test('结构判据只在长块上生效，短块不做统计', () => {
+  const cfg = testing.DEFAULTS
+  const short = Array.from({ length: 5 }, () => '时间紧。').join('\n')
+  assert.equal(testing.detectStructural(short, cfg), undefined, '少于 structuralMinSentences 句不判')
+})
+
+// ---- 退化历史指纹：插件与宿主之间的契约 -----------------------------------
+
+test('指纹：长度 + 头尾各 40 字，头尾不重复算', () => {
+  const { signatureOf } = testing
+  assert.ok(typeof signatureOf === 'function', 'signatureOf 要导出')
+  // 短文本（<= 40 字）：尾段为空
+  const short = '时间紧。行动。'
+  assert.equal(signatureOf(short), `${short.length}|${short}|`)
+  // 长文本：头 40 + 尾 40
+  const long = 'A'.repeat(40) + 'M'.repeat(100) + 'Z'.repeat(40)
+  assert.equal(signatureOf(long), `${long.length}|${'A'.repeat(40)}|${'Z'.repeat(40)}`)
+  // 长度相同的不同文本必须区分开（这正是尾段存在的意义）
+  const x = 'A'.repeat(40) + 'M'.repeat(100) + 'B'.repeat(40)
+  assert.notEqual(signatureOf(long), signatureOf(x))
+  // 空值不炸
+  assert.equal(signatureOf(undefined), '0||')
+})
+
+test('退化索引：真实会话里只挑出退化块，干净的块不进去', async () => {
+  const cfg = testing.DEFAULTS
+  // 干净块：长句、带具体路径与行号，长度过 120 字门槛。
+  const clean = '先读 lib/resolve.js 第 42 行，看 overlayPathOf 对 undefined 的兜底分支。'
+    + '它返回 base 而不是 resolve(base, entry)，这就是 427 用例挂掉的原因。'
+    + '改成 path.resolve 之后重跑，剩下等 CI。日志在 /tmp/a.log，看第 88 行到 96 行。'
+    + '如果还挂就去看 resolve.test.mjs 的断言，那里比较的是规范化之后的绝对路径。'
+  // 退化块：同样过 120 字，全是等待期的节拍。
+  const degen = ['提交成功。', '时间 10:22。', '写回帖。', '时间紧。', '行动。',
+    '回帖里要写清楚：这是第一步验证，不是修复完成。', '时间紧。', '行动。',
+    '时间 10:26。', '做。', '时间紧。', '行动。', '再检查一遍措辞。',
+    '时间紧。', '行动。', '时间 10:28。', '写。', '时间紧。', '行动。'].join('\n')
+  assert.ok(clean.length > 120 && degen.length > 120, '两块都要过 120 字门槛')
+
+  const events = [
+    { seq: 0, type: 'user/message', data: { message: { role: 'user', content: [{ type: 'text', text: '开始' }] } } },
+    { seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [
+      { type: 'reasoning', text: clean }, { type: 'text', text: '好' },
+    ] } } },
+    { seq: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [
+      { type: 'reasoning', text: degen }, { type: 'text', text: '继续' },
+    ] } } },
+  ]
+  const session = {
+    surface: { nodes: [0, 1, 2] },
+    eventAt: (seq) => events[seq],
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'thinking-guard-'))
+  process.env.THINKING_GUARD_DIR = dir
+  try {
+  testing.indexDegenerateHistory(session, cfg)
+  await testing.backfillIdle()
+  const n = JSON.parse(readFileSync(`${dir}/degenerate.json`, 'utf8')).signatures.length
+  assert.equal(n, 1, '只有退化那块进索引')
+  const file = `${dir}/degenerate.json`
+  const saved = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(saved.signatures.length, 1)
+  assert.equal(saved.signatures[0], testing.signatureOf(degen))
+  assert.ok(!saved.signatures.includes(testing.signatureOf(clean)), '干净块不许进索引')
+  } finally {
+    delete process.env.THINKING_GUARD_DIR
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('退化索引：增量扫描不许重复分析老块，也不许漏新块', async () => {
+  const cfg = testing.DEFAULTS
+  const mk = (seq, text) => ({ seq, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'reasoning', text }] } } })
+  const clean = '先读 lib/resolve.js 第 42 行看 overlayPathOf 的兜底分支，它返回 base 而不是 resolve(base, entry)。'
+    + '这就是 427 用例挂掉的原因，改成 path.resolve 之后重跑，剩下等 CI。日志在 /tmp/a.log 第 88 行。'
+  // 必须过 120 字门槛，否则索引直接跳过（第一版写短了，断言 0 !== 1）。
+  const degen = ['提交成功。', '时间 10:22。', '写回帖。', '时间紧。', '行动。',
+    '回帖里要写清楚：这是第一步验证，不是修复完成。', '时间紧。', '行动。',
+    '时间 10:26。', '做。', '时间紧。', '行动。', '再检查一遍措辞。',
+    '时间紧。', '行动。', '时间 10:28。', '写。', '时间紧。', '行动。'].join('\n')
+
+  const dir = mkdtempSync(join(tmpdir(), 'thinking-guard-'))
+  process.env.THINKING_GUARD_DIR = dir
+  try {
+    testing.resetPruneState()
+    const events = new Map()
+    const nodes = []
+    const add = (seq, text) => { events.set(seq, mk(seq, text)); nodes.push(seq) }
+    add(0, clean)
+    add(1, degen)
+    const session = { id: 'inc', surface: { nodes }, eventAt: (seq) => events.get(seq) }
+
+    testing.indexDegenerateHistory(session, cfg)
+    await testing.backfillIdle()
+    const first = JSON.parse(readFileSync(join(dir, 'degenerate.json'), 'utf8')).signatures.length
+    assert.equal(first, 1, '首轮要收录那条退化块')
+
+    // 没有新块时，第二次不该再收录任何东西。
+    const second = testing.indexDegenerateHistory(session, cfg)
+    assert.equal(second, 0, '没有新块时不该重复收录')
+
+    // 追加一条新的退化块，下一次必须收录到它。
+    add(2, degen.replace('提交成功。', '提交完成。'))
+    const third = testing.indexDegenerateHistory(session, cfg)
+    assert.equal(third, 1, '新块必须被扫到')
+
+    const saved = JSON.parse(readFileSync(join(dir, 'degenerate.json'), 'utf8'))
+    assert.ok(!saved.signatures.includes(testing.signatureOf(clean)), '干净块永远不进索引')
+    assert.equal(saved.signatures.length, 2)
+  } finally {
+    testing.resetPruneState()
+    delete process.env.THINKING_GUARD_DIR
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('退化索引：会话被压缩后节点变少，游标要重来而不是卡死', async () => {
+  const cfg = testing.DEFAULTS
+  const mk = (seq, text) => ({ seq, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'reasoning', text }] } } })
+  const degen = ['提交成功。', '时间 10:22。', '写回帖。', '时间紧。', '行动。',
+    '回帖里要写清楚：这是第一步验证，不是修复完成。', '时间紧。', '行动。',
+    '时间 10:26。', '做。', '时间紧。', '行动。', '再检查一遍措辞。',
+    '时间紧。', '行动。', '时间 10:28。', '写。', '时间紧。', '行动。'].join('\n')
+
+  const dir = mkdtempSync(join(tmpdir(), 'thinking-guard-'))
+  process.env.THINKING_GUARD_DIR = dir
+  try {
+    testing.resetPruneState()
+    const events = new Map()
+    let nodes = []
+    const add = (seq, text) => { events.set(seq, mk(seq, text)); nodes.push(seq) }
+    for (let seq = 0; seq < 6; seq += 1) add(seq, degen.replace('提交成功。', `提交完成${seq}。`))
+    const session = { id: 'compact', get surface() { return { nodes } }, eventAt: (seq) => events.get(seq) }
+
+    testing.indexDegenerateHistory(session, cfg)
+    await testing.backfillIdle()
+    assert.equal(JSON.parse(readFileSync(join(dir, 'degenerate.json'), 'utf8')).signatures.length, 6, '压缩前六条都要收录')
+
+    // 压缩：只剩最后两个节点，游标停在 5，比新的末尾还大
+    nodes = nodes.slice(-2)
+    events.set(10, mk(10, degen.replace('提交成功。', '压缩后新增。')))
+    nodes = [nodes[0], nodes[1], 10]
+    testing.indexDegenerateHistory(session, cfg)
+    await testing.backfillIdle()
+    const saved = JSON.parse(readFileSync(join(dir, 'degenerate.json'), 'utf8'))
+    assert.equal(saved.signatures.length, 7, `压缩后新增块要进索引，实际 ${saved.signatures.length}`)
+  } finally {
+    testing.resetPruneState()
+    delete process.env.THINKING_GUARD_DIR
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

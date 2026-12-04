@@ -27,6 +27,11 @@ const DEFAULTS = {
   enabled: true,
   /** 是否守卫 reasoning 增量。 */
   guardReasoning: true,
+  /**
+   * 是否把已落盘的退化思考索引出去（宿主序列化层读到就清空内容）。
+   * 关掉的话退化文本仍然每轮回流，只是这一次不再拦。
+   */
+  pruneHistory: true,
   /** 是否守卫可见正文增量（默认关：正文里的重复可能是用户在要的）。 */
   guardText: false,
   /** 检测窗口（尾部字符数）。 */
@@ -56,6 +61,10 @@ const DEFAULTS = {
   fragmentWindowChars: 800,
   /** 碎片填充：窗口内至少多少句才判定。 */
   fragmentMinSentences: 6,
+  /** 结构判据：至少多少句才统计模板占比（少于 10 句时占比噪音太大）。 */
+  structuralMinSentences: 10,
+  /** 结构判据：多短的句子算「填充句」（退化块的短句占比中位数 0.67，正常 0.41）。 */
+  structuralShortChars: 12,
   /** 碎片填充：连续多少句无对象短句触发。 */
   fragmentMinRun: 5,
   /** 碎片填充：同一碎片累计出现多少次触发。 */
@@ -161,6 +170,194 @@ const STATS_DIR = process.env.DSH_HOME
 /** 运行期数据目录；测试用 THINKING_GUARD_DIR 指到临时目录，别碰真库。 */
 function dataDir() {
   return process.env.THINKING_GUARD_DIR || STATS_DIR
+}
+
+/**
+ * 一段思考文本的指纹：长度 + 头尾各 40 字。
+ *
+ * 用途是把「哪些历史思考已经判定为退化」告诉宿主序列化层——那边要在发请求前
+ * 把这些块的内容清空，否则模型每一轮都能看见自己上一轮是怎么打拍子的，然后
+ * 接着打。指纹而不是明文，是因为那个索引文件会被宿主任意读取，没必要把整段
+ * 退化文本再抄一份到磁盘上。
+ *
+ * 头尾 + 长度在几百个历史块里几乎不会撞车；真撞了也只是多清一段退化文本，
+ * 不影响正确性。
+ */
+export function signatureOf(text) {
+  const s = String(text ?? '')
+  const head = s.slice(0, 40)
+  const tail = s.length > 40 ? s.slice(-40) : ''
+  return `${s.length}|${head}|${tail}`
+}
+
+/** 退化索引文件：宿主序列化层按 mtime 读它，决定哪些历史思考要置空。 */
+const DEGENERATE_FILE = 'degenerate.json'
+/** 在跑的后台补扫任务；等它们全部结束用。 */
+const backfills = new Set()
+
+/** 每个会话扫到哪了：已扫到的顶部位置 + 攒下的指纹。 */
+const pruneState = new Map()
+
+/** 指纹总数上限，防止开了几百个会话把文件撑爆。 */
+const PRUNE_MAX_SIGNATURES = 4000
+
+/**
+ * 后台补扫的分片粒度（毫秒）。每片干这么久就让出事件循环，
+ * 保证不把 pre-step 或别的回调卡住。
+ */
+const PRUNE_SLICE_MS = 20
+
+/**
+ * 扫一遍模型可见历史，把判为退化的思考块指纹记下来，供宿主序列化层清空。
+ *
+ * 只写指纹、不碰会话：日志原文一个字都不动，人回看 transcript 仍然完整。
+ * 宿主那边读到指纹就把对应块的内容置空再发出去——拦的是「回流」，不是「记录」。
+ *
+ * 两条路径：
+ *   1. 前台（同步）：只扫上次之后新增的块，通常 1 个，耗时 0–3 毫秒。
+ *   2. 后台（异步）：首次见到这个会话时启动，从新往旧把整段历史补扫一遍，
+ *      每 20 毫秒让出事件循环。为什么要补扫历史：装插件之前攒下的退化文本
+ *      如果不清，模型每轮还在看，问题原样存在。
+ *
+ * 为什么不在前台补扫：pre-step 是同步的，扫 3000 节点要 1.4 秒。
+ * 按时间片在前台做，老会话要几十步才追平，这几十步里退化照旧回流——
+ * 等于「为了不卡，先污染几十轮」。后台跑完只需要一两秒。
+ *
+ * @param session 会话对象（要能读 surface.nodes 与 eventAt）
+ * @param cfg 守卫配置
+ * @returns 本次同步路径新收录的块数
+ */
+export function indexDegenerateHistory(session, cfg) {
+  const nodes = session?.surface?.nodes
+  if (!Array.isArray(nodes) || nodes.length === 0) return 0
+  const key = session?.id ?? session?.sessionId ?? 'default'
+  let state = pruneState.get(key)
+  if (state === undefined) {
+    state = { top: -1, signatures: new Set(), backfilling: false }
+    pruneState.set(key, state)
+  }
+  const eventAt = typeof session.eventAt === 'function' ? session.eventAt.bind(session) : () => undefined
+
+  /** 分析一个节点里够长的思考块，收录明显退化的。返回新收录条数。 */
+  const take = (index) => {
+    const event = eventAt(nodes[index])
+    if (event?.type !== 'assistant/message') return 0
+    const content = event.data?.message?.content
+    if (!Array.isArray(content)) return 0
+    let added = 0
+    for (const part of content) {
+      if (part?.type !== 'reasoning') continue
+      const text = String(part.text ?? '')
+      // 太短的块没有统计意义，也判不出退化。
+      if (text.length < 120) continue
+      const hit = analyze(text, cfg)
+      if (!hit || (hit.filter !== true && hit.watch !== true)) continue
+      const signature = signatureOf(text)
+      if (state.signatures.has(signature)) continue
+      state.signatures.add(signature)
+      added += 1
+    }
+    return added
+  }
+
+  // 会话被压缩（compaction）后 surface 会整体换掉，节点数可能变少。
+  // 这时旧游标没有意义，重新从末尾算起；重复收录由集合去重兜住。
+  const fresh = state.top < 0 || nodes.length - 1 < state.top
+
+  let added = 0
+  if (fresh) {
+    // 首次见到：前台不扫，交给后台整段补扫。
+    state.top = nodes.length - 1
+    startBackfill(key, session, cfg, state, eventAt)
+  } else {
+    for (let i = nodes.length - 1; i > state.top; i -= 1) added += take(i)
+    state.top = nodes.length - 1
+  }
+
+  if (added > 0) persistSignatures(cfg)
+  return added
+}
+
+/**
+ * 后台补扫：从最新往最旧走完整段历史，分片让出事件循环。
+ *
+ * 不 await、不阻塞调用方；跑完自己写盘。同一个会话同时只跑一份。
+ */
+function startBackfill(key, session, cfg, state, eventAt) {
+  if (state.backfilling) return
+  state.backfilling = true
+  const nodes = [...(session?.surface?.nodes ?? [])]
+  const run = async () => {
+    try {
+      let index = nodes.length - 1
+      let added = 0
+      while (index >= 0) {
+        const sliceEnd = Date.now() + PRUNE_SLICE_MS
+        while (index >= 0 && Date.now() < sliceEnd) {
+          const event = eventAt(nodes[index])
+          index -= 1
+          if (event?.type !== 'assistant/message') continue
+          const content = event.data?.message?.content
+          if (!Array.isArray(content)) continue
+          for (const part of content) {
+            if (part?.type !== 'reasoning') continue
+            const text = String(part.text ?? '')
+            if (text.length < 120) continue
+            const hit = analyze(text, cfg)
+            if (!hit || (hit.filter !== true && hit.watch !== true)) continue
+            const signature = signatureOf(text)
+            if (state.signatures.has(signature)) continue
+            state.signatures.add(signature)
+            added += 1
+          }
+        }
+        if (added > 0) {
+          persistSignatures(cfg)
+          added = 0
+        }
+        await new Promise(resolve => setImmediate(resolve))
+      }
+    } catch (error) {
+      if (cfg.log !== false) console.warn('[thinking-guard] 历史补扫失败', error?.message ?? error)
+    } finally {
+      state.backfilling = false
+    }
+  }
+  // 记下在跑的 Promise（不是函数本身）：backfillIdle 要 await 的是它，
+  // 塞进函数的话 allSettled 立刻返回，断言就和后台任务赛跑了。
+  const task = run().finally(() => backfills.delete(task))
+  backfills.add(task)
+}
+
+/**
+ * 等所有后台补扫结束。
+ *
+ * 生产路径不需要它——补扫本来就不该被等。存在的意义是让测试能确定性地断言
+ * 「扫完之后索引里有什么」，否则断言会和后台任务赛跑。
+ */
+export async function backfillIdle() {
+  while (backfills.size > 0) await Promise.allSettled([...backfills])
+}
+
+/** 把各会话攒下的指纹合并写盘（原子替换）。 */
+function persistSignatures(cfg) {
+  const all = new Set()
+  for (const entry of pruneState.values()) for (const signature of entry.signatures) all.add(signature)
+  const signatures = [...all].slice(-PRUNE_MAX_SIGNATURES)
+  const file = join(dataDir(), DEGENERATE_FILE)
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, JSON.stringify({ updated: Date.now(), signatures }))
+    renameSync(tmp, file)
+  } catch (error) {
+    if (cfg.log !== false) console.warn('[thinking-guard] 退化索引写入失败', error?.message ?? error)
+  }
+}
+
+/** 仅供测试：清空增量扫描状态。 */
+export function resetPruneState() {
+  pruneState.clear()
 }
 
 function emptyStats() {
@@ -419,6 +616,19 @@ const CJK_FILLER_CHARS = /[的了是在于我你他她它这那就也都还又�
 const CLOCK_RE = /(?:当前时间|现在|当前|此刻|时间|约|大约|大概)?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?/g
 /** 整句就是一句报时（可带「时间」「点/分」和句末标点）。 */
 const CLOCK_LINE_RE = /^(?:时间|现在|当前时间|此刻|约|大约|大概)?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?\s*(?:点|分)?\s*[。.！!]?$/
+
+/**
+ * 鼓点锚点：等待期的自我催促句。
+ *
+ * 「时间 14:35」这种绝对报时被剥掉之后，模型会换壳继续打拍子 —— 实测
+ * 2026-12-04 的 fishtank 会话，报时句命中率从 96% 掉到 10%，但每块都变成
+ * 「时间紧。行动。时间紧。行动。」，节奏一模一样，只是不再写数字。
+ * 所以锚点必须同时认「报时」和「催促」两种壳。
+ */
+const DRUM_ANCHOR_RE = /时间(?:很|挺)?紧|时间不多|时间不够|时间有限|赶时间|来不及/
+
+/** 这一句是不是鼓点锚点（报时句或自我催促句）。 */
+const isDrumAnchor = (text) => CLOCK_LINE_RE.test(String(text).trim()) || DRUM_ANCHOR_RE.test(text)
 
 /**
  * 一句话的实词指纹：数字、路径、拉丁标识符、剥掉虚词后的中文实词片段。
@@ -779,7 +989,7 @@ function detectFragmentFlood(text, cfg) {
   // 实测真实会话里 54 个 88–151 字的短块符合此形态，全部是退化。
   const clockDrum = sentences.some((sentence, index) => index > 0
     && index < sentences.length - 1
-    && CLOCK_LINE_RE.test(sentence.text))
+    && isDrumAnchor(sentence.text))
   if (clockDrum && fragmentTotal >= cfg.fragmentMinTotal - 1 && ratio >= cfg.fragmentRatio) {
     return { kind: 'fragment-drip', run: fragmentTotal, ratio, mute: false, filter: true, drum: true }
   }
@@ -833,6 +1043,89 @@ function detectFiller(text, cfg) {
   return { kind: 'filler', mute: cfg.muteOnFiller }
 }
 
+/**
+ * 句子归一化成「模板」：数字一律抹成占位符，标点空白全去，**英文词保留原样**。
+ * 抹数字是因为报时句 `时间 16:35` → `时间 16:37` 只差一个数字，字符层面看是
+ * 两句不同的话，模板层面看是同一句念两遍 —— 退化正是这个形态。
+ * 英文词不能归一：试过把 `[A-Za-z0-9_.-/]{2,}` 全抹成占位符，结果 `dsh-agent`
+ * `inbox` `append` 全变成同一个模板，正常技术思考被误判 28%。
+ */
+function sentenceTemplate(seg) {
+  return seg
+    .replace(/```[\s\S]*?```/g, '\u2039code\u203a')
+    .replace(/`[^`]*`/g, '\u2039code\u203a')
+    .replace(/\d+/g, '\u2039n\u203a')
+    .replace(/[\s\p{P}\p{S}]/gu, '')
+}
+
+/**
+ * 结构判据：不认词，只认形状。
+ *
+ * 退化会换壳 —— 报时句被剥掉之后当天就换成「时间紧。行动。时间紧。行动。」，
+ * 命中率从 96% 掉到 10%，退化量却没少。任何锚在具体词上的判据都只是
+ * 「已知形态的黑名单」，而模型是生成器，黑名单永远追不上。
+ * 这个判据只看四个与词无关的量：
+ *   短句占比 / 单一模板最高占比 / 重复句占比 / 模板丰富度。
+ *
+ * 2026-12-04 在 fishtank 会话 807 个真实块上实测（p10/p50/p90）：
+ *   退化块  短句 0.48/0.67/0.86   top 0.14/0.24/0.38  重复 0.00/0.30/0.50  丰富度 0.57/0.73/0.89
+ *   正常块  短句 0.20/0.41/0.61   top 0.04/0.11/0.22  重复 0.00/0.00/0.19  丰富度 0.81/0.94/1.00
+ * 判据（句数>=10 且 topCount>=3 且 topShare>=0.12 且 shortShare>=0.45）：
+ *   召回 72%，误判 13%。
+ *
+ * 误判偏高，所以它**不删字**，只标 watch：告诉状态机「这块有嫌疑」，
+ * 让宽限期缩短、检查加密，给已知判据提供先验。删字仍由精确判据执行。
+ */
+function detectStructural(text, cfg) {
+  const window = text.length > cfg.fragmentWindowChars ? text.slice(-cfg.fragmentWindowChars) : text
+  // 句子边界不能把「1.」「2.」这种编号列表项切成孤零零的数字：`1. 建临时目录`
+  // 按英文句号切开会得到一句 `1.`，归一化后就是模板 `‹n›`，同一个块里三个编号
+  // 就凑成「最高频模板出现 3 次」，正常的技术列表全被判可疑（实测 13% 误判全是它）。
+  // 所以句号前是数字时不切。
+  const delim = /[。！？!?；;\n]|(?<!\d)\.(?=\s|$)/g
+  const sentences = []
+  let cursor = 0
+  let m
+  while ((m = delim.exec(window))) {
+    const t = window.slice(cursor, m.index).trim()
+    if (t) sentences.push(t)
+    cursor = m.index + m[0].length
+  }
+  const tail = window.slice(cursor).trim()
+  if (tail) sentences.push(tail)
+  if (sentences.length < cfg.structuralMinSentences) return undefined
+
+  const counts = new Map()
+  let short = 0
+  for (const sentence of sentences) {
+    if (sentence.length <= cfg.structuralShortChars) short += 1
+    const tpl = sentenceTemplate(sentence)
+    if (!tpl) continue
+    counts.set(tpl, (counts.get(tpl) ?? 0) + 1)
+  }
+  const total = sentences.length
+  let topCount = 0
+  let repeated = 0
+  for (const [, c] of counts) {
+    if (c > topCount) topCount = c
+    if (c >= 3) repeated += c
+  }
+  const topShare = topCount / total
+  const shortShare = short / total
+  if (topCount < 3 || topShare < 0.12 || shortShare < 0.45) return undefined
+  return {
+    kind: 'structural',
+    sentences: total,
+    topShare,
+    shortShare,
+    repeatShare: repeated / total,
+    uniq: counts.size / total,
+    mute: false,
+    filter: false,
+    watch: true,
+  }
+}
+
 function analyze(text, cfg) {
   return detectFragmentBurst(text, cfg)
     ?? detectFragmentFlood(text, cfg)
@@ -841,6 +1134,7 @@ function analyze(text, cfg) {
     ?? detectSentenceLoop(text, cfg)
     ?? detectStall(text, cfg)
     ?? detectFiller(text, cfg)
+    ?? detectStructural(text, cfg)
 }
 
 // -------------------------------------------------------------- stream guard
@@ -863,6 +1157,11 @@ function createBlockState() {
     consumed: 0,
     dropped: 0,
     hit: undefined,
+    /**
+     * 结构判据标了「这块形状可疑」，但还没到删字的把握。
+     * 作用：宽限期压到 1/4、检查间隔不再随长度放宽，让精确判据更早起作用。
+     */
+    watch: false,
     lastCheck: 0,
     /** 命中时的样本（面板展示用，命中那一刻就固定，别让后续文本覆盖）。 */
     sample: '',
@@ -916,7 +1215,9 @@ function shadowFeed(state, text, cfg) {
   }
   // 检查间隔随文本长度自适应：4000 字的块按固定 24 字一检要跑 167 次 analyze
   // （实测 633ms），而周期判据不需要这么密——越长越疏，灵敏度几乎不损失。
-  const interval = cfg.checkEveryChars + Math.min(40, Math.floor(state.consumed / 200))
+  const interval = state.watch
+    ? cfg.checkEveryChars
+    : cfg.checkEveryChars + Math.min(40, Math.floor(state.consumed / 200))
   if (state.consumed - state.lastCheck < interval) return
   state.lastCheck = state.consumed
   const hit = analyze(state.all, cfg)
@@ -943,6 +1244,38 @@ function mayDrop(state, wouldDrop, cfg, budget) {
   return true
 }
 
+/**
+ * 鼓点后续句：锚点句后面紧跟的短句也是一拍。
+ *
+ * 「时间紧。行动。」里的「行动」是实词，`isFragmentSentence` 会放行，于是
+ * 一个节拍只删掉前半（时间紧），后半（行动）继续留在块里 —— 模型下一轮
+ * 看见自己还在喊「行动」，接着喊。实测 2026-12-04 会话每块重复三五次。
+ * 只收集长度 ≤ fragmentMaxChars 的短句，且必须紧跟在锚点句之后，正常论述
+ * 里「现在 14:35，开始跑测试」这种锚点不在句首、后面也没有孤立短句，不受影响。
+ */
+function drumFollowSet(all, cfg) {
+  const split = /[。！？!?；;\n]|\.(?=\s|$)/g
+  const parts = []
+  let cursor = 0
+  let m
+  while ((m = split.exec(all))) {
+    parts.push(all.slice(cursor, m.index))
+    cursor = m.index + m[0].length
+  }
+  parts.push(all.slice(cursor))
+  const set = new Set()
+  // 连续分隔符（「时间紧。\n行动。」里的 。 和 \n）会切出空段，空段必须跳过但不能
+  // 把「上一句」也清掉，否则锚点后面那句永远接不上。
+  let prevBody = ''
+  for (const part of parts) {
+    const cur = part.trim()
+    if (!cur) continue
+    if (prevBody && cur.length <= cfg.fragmentMaxChars && isDrumAnchor(prevBody)) set.add(cur)
+    prevBody = cur
+  }
+  return set
+}
+
 function applyFilter(state, cfg, force = false) {
   const delim = /[。！？!?；;\n]|\.(?=\s|$)/g
   let lastEnd = -1
@@ -965,9 +1298,13 @@ function applyFilter(state, cfg, force = false) {
   if (cursor < chunkText.length) parts.push(chunkText.slice(cursor))
 
   const bodyOf = (seg) => seg.replace(/[。！？!?；;\n]|\s+$/g, '').trim()
+  const drumMode = state.hit?.drum === true
+  const drumFollow = drumMode ? drumFollowSet(state.all, cfg) : undefined
   const isFrag = (seg) => {
     const body = bodyOf(seg)
-    return body !== '' && isFragmentSentence(body, cfg.fragmentMaxChars)
+    if (body === '') return false
+    if (drumFollow?.has(body)) return true
+    return isFragmentSentence(body, cfg.fragmentMaxChars)
   }
   /**
    * 「硬空转」：中文里剥掉虚词后一个字都不剩的极短句（做 / 好 / 发话 / 动手）。
@@ -996,7 +1333,9 @@ function applyFilter(state, cfg, force = false) {
   // 连 3 句才动手。门槛从 2 提到 3 的理由：实测里两句英文过渡句
   // （"I should check it. Let me look at the log."）夹在技术叙述中间就被判成
   // 退化，一次丢 93 字；真退化从来不是两句。硬空转（做/好/动手）单句即删。
-  const act = run >= 3 || hard
+  // drum 命中是例外：打拍子是**间隔**出现的（时间紧。内容。时间紧。），连续计数器
+  // 必然归零，靠 run>=3 永远不动手，于是整块原样放行。这里改成单句即删。
+  const act = drumMode ? parts.some(isFrag) : (run >= 3 || hard)
   let out = ''
   if (!act) {
     out = chunkText
@@ -1018,6 +1357,14 @@ function applyFilter(state, cfg, force = false) {
   if (!out) return undefined
   state.emitted += out
   return out
+}
+
+/**
+ * 宽限期：命中后先观察多少字，确认真内容就撤销判定。
+ * 结构判据标了可疑时压到 1/4 —— 嫌疑块里再等 160 字，垃圾早就流进历史了。
+ */
+function graceLimit(state, cfg) {
+  return state.watch ? Math.max(20, Math.floor(cfg.graceChars / 4)) : cfg.graceChars
 }
 
 function feed(state, text, cfg) {
@@ -1051,7 +1398,7 @@ function feed(state, text, cfg) {
     if (hasSubstance(state.all.slice(freshStart), cfg)) {
       state.pendingHit = undefined
       state.hit = undefined
-    } else if (state.pendingHit.tail >= cfg.graceChars) {
+    } else if (state.pendingHit.tail >= graceLimit(state, cfg)) {
       return settlePending(state, cfg)
     } else {
       // 观察期不放行，等结论；这样确认命中时能整段丢弃。
@@ -1085,6 +1432,12 @@ function feed(state, text, cfg) {
         return undefined
       }
       state.pendingHit = setPending(state, hit)
+      return undefined
+    }
+    // 结构判据只标可疑，不删字：它误判 13%，删字仍交给精确判据。
+    if (hit && hit.watch) {
+      state.watch = true
+      state.lastCheck = state.consumed
       return undefined
     }
     if (hit && hit.filter) {
@@ -1207,9 +1560,14 @@ function purgeEmittedTail(state, cfg, windowChars = 240) {
   }
   if (cursor < tail.length) parts.push(tail.slice(cursor))
   const bodyOf = (seg) => seg.replace(/[。！？!?；;\n]|\s+$/g, '').trim()
+  const drumMode = state.hit?.drum === true
+  const drumFollow = drumMode ? drumFollowSet(full, cfg) : undefined
+  // 打拍子是间隔出现的，凑不出连续三句；drum 命中时单句即删。
+  const needFrag = drumMode ? 1 : 3
   const isFrag = (seg) => {
     const body = bodyOf(seg)
     if (body === '') return false
+    if (drumFollow?.has(body)) return true
     // 单字吸子没有标点，整段就是一句（「好好好好…」），按句长判会漏。
     // 这条单独拎出来当「硬碎片」：一句就把整段吞了，不需要凑够三句。
     if (detectShortCycle(body, cfg) !== undefined) return true
@@ -1230,13 +1588,13 @@ function purgeEmittedTail(state, cfg, windowChars = 240) {
       runLen += 1
       continue
     }
-    if (runLen >= 3) state.dropped += run.length
+    if (runLen >= needFrag) state.dropped += run.length
     else kept += run
     run = ''
     runLen = 0
     kept += seg
   }
-  if (runLen >= 3) state.dropped += run.length
+  if (runLen >= needFrag) state.dropped += run.length
   else kept += run
   state.emitted = head + kept
   return state.emitted
@@ -1256,7 +1614,7 @@ function flush(state, cfg) {
     if (hit?.mute) {
       state.pendingHit = {
         hit,
-        tail: cfg.graceChars,
+        tail: graceLimit(state, cfg),
         keepTail: hit.keepChars == null ? undefined : state.all.length - hit.keepChars,
       }
       return settlePending(state, cfg)
@@ -1725,6 +2083,16 @@ export function apply(ctx, config = {}) {
     if (!sessionId) return decision
     let out = decision
 
+    // ---- 退化历史索引：把已落盘的退化思考指纹写出去，宿主序列化层据此清空，
+    //      断掉「上一轮的碎碎念喂回这一轮」这条自我强化回路。
+    if (cfg.pruneHistory !== false) {
+      try {
+        indexDegenerateHistory(agent?.session, cfg)
+      } catch (error) {
+        if (cfg.log !== false) console.warn('[thinking-guard] 退化索引扫描失败', error?.message ?? error)
+      }
+    }
+
     // ---- 静默守卫：连着几步只调工具、没跟主人说一句人话，就插一条提醒。
     if (cfg.silentSteps > 0) {
       const events = typeof agent?.session?.ownEvents === 'function' ? agent.session.ownEvents() : []
@@ -1772,6 +2140,10 @@ export function apply(ctx, config = {}) {
 /** 仅供本地测试使用的内部导出，生产路径不读它。 */
 export const testing = {
   analyze,
+  signatureOf,
+  indexDegenerateHistory,
+  backfillIdle,
+  resetPruneState,
   detectCycle,
   detectShortCycle,
   detectSentenceLoop,
@@ -1780,6 +2152,7 @@ export const testing = {
   isEnFragment,
   contentWords,
   detectStall,
+  detectStructural,
   detectFragmentBurst,
   detectFiller,
   guardStream,
