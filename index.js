@@ -147,6 +147,12 @@ const DEFAULTS = {
    */
   injectRules: false,
   /**
+   * 进退化索引的碎片比例门槛（默认 0.5，是流式拦截门槛的两倍）。
+   * 为什么比流式严：流式判错只损失这一次输出的一小段，索引判错等于那条思考
+   * 以后每一轮都对模型不可见。实测干净工作会话里被流式判据标记的块 ratio 只有
+   * 0.2–0.29，0.5 能把它们全挡在外面。*/
+  indexMinRatio: 0.5,
+  /**
    * 用户明确要求重复输出时的豁免：最近一条用户消息匹配这些词，
    * 本轮守卫自动让路（写测试数据、生成占位符、写排比句都会撞上）。
    */
@@ -197,6 +203,42 @@ const backfills = new Set()
 
 /** 每个会话扫到哪了：已扫到的顶部位置 + 攒下的指纹。 */
 const pruneState = new Map()
+
+/**
+ * 去掉「引用」再做判定：围栏代码、行内反引号、「…」引号里的内容。
+ *
+ * 为什么：模型在分析退化现象时会把退化样本原样引一段进来（「时间 16:35。等 2 分钟。
+ * 时间紧。做。…」）。那是数据，不是它在打拍子，但对切句统计来说长得一模一样，
+ * 于是整块被误判，最后把它自己的分析也清空了。实测：本会话 541 个块里被误判的
+ * 5 个全部含引用，剥掉引用后全部恢复正常；同一批真实退化语料 325 个只掉 3 个
+ * （掉的那 3 个也是引用型）。
+ */
+export function stripQuoted(text) {
+  return String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/「[^」]*」/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+}
+
+/**
+ * 这一块够不够格进索引（进索引就意味着模型从此看不见它的内容）。
+ *
+ * 比流式拦截的门槛更严，因为两者代价不同：
+ *   - 流式拦截只影响「这一次的输出」，判错一次损失一小段；
+ *   - 索引影响「以后每一轮的可见历史」，判错一次那条思考就永远看不见了。
+ * 所以要求碎片比例 >= 0.5（流式只要 0.25）。实测本会话 333 个块里有 4 个被流式
+ * 判据标记，比例都在 0.2 上下——它们是「短句多的正常工作记录」，不是退化。
+ *
+ * @param text 原始块文本
+ * @param cfg 守卫配置
+ */
+export function shouldIndex(text, cfg) {
+  const hit = analyze(stripQuoted(text), cfg)
+  if (!hit) return false
+  if (hit.watch === true && hit.filter !== true) return false
+  const ratio = typeof hit.ratio === 'number' ? hit.ratio : 1
+  return ratio >= cfg.indexMinRatio
+}
 
 /** 指纹总数上限，防止开了几百个会话把文件撑爆。 */
 const PRUNE_MAX_SIGNATURES = 4000
@@ -250,8 +292,7 @@ export function indexDegenerateHistory(session, cfg) {
       const text = String(part.text ?? '')
       // 太短的块没有统计意义，也判不出退化。
       if (text.length < 120) continue
-      const hit = analyze(text, cfg)
-      if (!hit || (hit.filter !== true && hit.watch !== true)) continue
+      if (!shouldIndex(text, cfg)) continue
       const signature = signatureOf(text)
       if (state.signatures.has(signature)) continue
       state.signatures.add(signature)
@@ -303,8 +344,7 @@ function startBackfill(key, session, cfg, state, eventAt) {
             if (part?.type !== 'reasoning') continue
             const text = String(part.text ?? '')
             if (text.length < 120) continue
-            const hit = analyze(text, cfg)
-            if (!hit || (hit.filter !== true && hit.watch !== true)) continue
+            if (!shouldIndex(text, cfg)) continue
             const signature = signatureOf(text)
             if (state.signatures.has(signature)) continue
             state.signatures.add(signature)
@@ -2141,6 +2181,8 @@ export function apply(ctx, config = {}) {
 export const testing = {
   analyze,
   signatureOf,
+  stripQuoted,
+  shouldIndex,
   indexDegenerateHistory,
   backfillIdle,
   resetPruneState,

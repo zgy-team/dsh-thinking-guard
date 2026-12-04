@@ -896,3 +896,61 @@ test('退化索引：会话被压缩后节点变少，游标要重来而不是�
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('引用不算退化：模型引用退化样本做分析时，不许把它自己的分析也清掉', () => {
+  const cfg = testing.DEFAULTS
+  // 真实误判样本：分析退化现象时把退化原文引进来
+  const analysis = [
+    '41/41 全绿。',
+    '现在做端到端验证：模拟真实退化流，确认：',
+    '1. 命中',
+    '2. block-end 的 text 里没有碎片句',
+    '3. 正常思考不受影响',
+    '写一个 script 测。',
+    '真实退化样本（seq 5120 开头部分）：',
+    '「时间 16:35。等 2 分钟。时间紧。做。时间紧。sleep 150 再看。时间 16:37。做。…」',
+    '测流式喂入，看导出的 block-end text。',
+  ].join('\n')
+
+  // 原文会被判退化（引用部分被当成节拍）
+  assert.ok(testing.analyze(analysis, cfg), '未剥引用时确实会误判')
+  // 剥掉引用后必须是干净的
+  assert.equal(testing.analyze(testing.stripQuoted(analysis), cfg), undefined, '剥掉引用后不该命中')
+
+  // 真退化不靠引用，剥了照样抓
+  const degen = ['时间 10:22。', '写回帖。', '时间紧。', '行动。'].join('\n').repeat(5)
+  assert.ok(testing.stripQuoted(degen) === degen, '没有引用时不改动原文')
+  assert.ok(testing.analyze(testing.stripQuoted(degen), cfg), '真退化剥了引用照样命中')
+})
+
+test('索引只收剥引用后仍判退化的块', async () => {
+  const cfg = testing.DEFAULTS
+  const quoted = '分析这段退化样本：「时间 16:35。等 2 分钟。时间紧。做。时间紧。sleep 150 再看。时间 16:37。做。时间 16:38。做。」\n'
+    + '这个形态的特征是报时句和短祈使句交错，属于等待期空转。'
+    + '要验证的是 fragment-drip 能不能抓到它，以及抓到之后 block-end 的 text 里还剩什么。'
+    + '先写个脚本喂进 guardStream 看看。'
+  const real = ['提交成功。', '时间 10:22。', '写回帖。', '时间紧。', '行动。',
+    '回帖里要写清楚：这是第一步验证，不是修复完成。', '时间紧。', '行动。',
+    '时间 10:26。', '做。', '时间紧。', '行动。', '再检查一遍措辞。',
+    '时间紧。', '行动。', '时间 10:28。', '写。', '时间紧。', '行动。'].join('\n')
+
+  const dir = mkdtempSync(join(tmpdir(), 'thinking-guard-'))
+  process.env.THINKING_GUARD_DIR = dir
+  try {
+    testing.resetPruneState()
+    const events = new Map()
+    const nodes = []
+    const add = (seq, text) => { events.set(seq, { seq, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'reasoning', text }] } } }); nodes.push(seq) }
+    add(0, quoted)
+    add(1, real)
+    const session = { id: 'quoted', get surface() { return { nodes } }, eventAt: (seq) => events.get(seq) }
+    testing.indexDegenerateHistory(session, cfg)
+    // finally 在 return 的 promise 结算前就会跑，必须 await 完再清理目录。
+    await testing.backfillIdle()
+    const saved = JSON.parse(readFileSync(join(dir, 'degenerate.json'), 'utf8'))
+    assert.equal(saved.signatures.length, 1, '只收那条真退化')
+    assert.equal(saved.signatures[0], testing.signatureOf(real))
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+})
