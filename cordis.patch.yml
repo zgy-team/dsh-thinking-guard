@@ -1,0 +1,36 @@
+- insert:
+    - id: thinking-guard
+      name: '@local/thinking-guard'
+      config:
+        enabled: true
+        guardReasoning: true
+        muteOnFiller: false
+        # 掐断流会让这个 step 没有任何工具调用，turn 直接结束——默认关。
+        abortOnHit: false
+        # 命中后先给 160 字宽限：后面若冒出带对象真内容就撤销判定。
+        graceChars: 160
+        # 碎片判据：>=6 句才开始看，窗口 800 字
+        fragmentMinSentences: 6
+        fragmentMinRun: 5
+        fragmentMinTotal: 4
+        fragmentRatio: 0.25
+        fragmentTopCount: 10
+        # ---- 安全边界 ----
+        # 观察模式：照常检测计数，一个字都不改。第一次装建议先开一天看看误杀。
+        dryRun: false
+        # 单块丢弃比例上限；块内字数不到 minRatioChars 时这条不生效（短块本来没多少可吃）。
+        maxDropRatio: 0.5
+        minRatioChars: 200
+        # 每轮累计最多丢多少字，超过就整段放行，宁可漏杀。
+        maxDropPerTurn: 1200
+        # 计数器过期时间（分钟）：自动续跑没有新用户消息时靠它兜底重置。
+        counterResetMinutes: 30
+        # 用户明确要「逐字/原样/重复输出」时本轮停手。
+        exemptOnRequest: true
+        exemptWords: '重复|逐字|一字不差|原样输出|占位符|测试数据|批量生成|verbatim|repeat|placeholder'
+        # 规则段注入：AGENTS.md §0 只是身份指针，那套思考纪律只以「记忆准则」形式躺在
+        # §2 常驻段（还被 150 字截断），措辞是引用不是纪律条文。主人 2026-12-02 问
+        # 「没看到上下文注入」后改成 true——RULES 约 560 字，每轮多这点开销。
+        # 这里只是出厂默认；面板里一拨就写进 ~/.dsh/thinking-guard/config.json 并
+        # 即时挂/摘规则段，用户自己的选择优先于本行。
+        injectRules: true

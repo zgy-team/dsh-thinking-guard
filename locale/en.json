@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Thinking Guard",
+    "description": "Truncates degenerate repetition in reasoning: verbatim cycles, near-duplicate sentences, and runs of objectless filler get cut in place, with a next-step reminder to say it is waiting instead of padding the gap.",
+    "detail": "docs/DETAIL.md"
+  }
+}
